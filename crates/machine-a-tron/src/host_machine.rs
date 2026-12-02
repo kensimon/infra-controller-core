@@ -32,6 +32,7 @@ use nv_redfish::schema::resource::PowerState;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Interval;
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -319,14 +320,22 @@ impl HostMachine {
             self.resume_dpus();
         }
 
+        let cancellation = CancellationToken::new();
+        let actor_cancellation = cancellation.clone();
         let join_handle = tokio::task::Builder::new()
             .name(&format!("Host {}", self.mat_id))
             .spawn(async move {
                 loop {
-                    if !self.run_iteration(&mut message_rx).await {
+                    let keep_running = tokio::select! {
+                        biased;
+                        () = actor_cancellation.cancelled() => false,
+                        keep_running = self.run_iteration(&mut message_rx) => keep_running,
+                    };
+                    if !keep_running {
                         break;
                     }
                 }
+                self.state_machine.stop_os().await;
             })
             .unwrap();
 
@@ -340,6 +349,7 @@ impl HostMachine {
             bmc_injection,
             bmc_control_tx,
 
+            cancellation,
             join_handle: Mutex::new(Some(join_handle)),
         }))
     }
@@ -559,6 +569,7 @@ enum HostMachineMessage {
 #[derive(Debug)]
 struct HostMachineActor {
     message_tx: mpsc::UnboundedSender<HostMachineMessage>,
+    cancellation: CancellationToken,
     join_handle: Mutex<Option<JoinHandle<()>>>,
     live_state: Arc<RwLock<LiveState>>,
     mat_id: Uuid,
@@ -641,6 +652,7 @@ impl MachineHandle {
         let (message_tx, _message_rx) = mpsc::unbounded_channel();
         Self(Arc::new(HostMachineActor {
             message_tx,
+            cancellation: CancellationToken::new(),
             join_handle: Mutex::new(None),
             live_state: Arc::new(RwLock::new(LiveState::default())),
             mat_id: Uuid::new_v4(),
@@ -866,9 +878,7 @@ impl MachineHandle {
         for dpu in &self.0.dpus {
             dpu.abort();
         }
-        if let Some(join_handle) = self.0.join_handle.lock().unwrap().take() {
-            join_handle.abort();
-        }
+        self.0.cancellation.cancel();
     }
 
     pub(super) async fn abort_and_wait(&self) -> eyre::Result<()> {
@@ -878,8 +888,8 @@ impl MachineHandle {
             .iter()
             .filter_map(DpuMachineHandle::abort_task)
             .collect::<Vec<_>>();
+        self.0.cancellation.cancel();
         if let Some(join_handle) = self.0.join_handle.lock().unwrap().take() {
-            join_handle.abort();
             join_handles.push(join_handle);
         }
 

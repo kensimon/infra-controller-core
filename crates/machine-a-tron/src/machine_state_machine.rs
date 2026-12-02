@@ -41,7 +41,7 @@ use crate::bmc_mock_wrapper::{BmcCommand, BmcDhcpRecovery, BmcMockWrapper, BmcMo
 use crate::config::{MachineATronContext, MachineConfig};
 use crate::dhcp_wrapper::{
     DhcpRelayError, DhcpRelayResult, DhcpRequestInfo, DhcpRequester, DhcpResponseInfo,
-    DpuDhcpRelay, vendor_class,
+    DpuDhcpRelay, DpuDhcpRelayHandle, vendor_class,
 };
 use crate::expected_inventory::pushback_delay;
 use crate::lifecycle_timings::{LifecycleTimings, PlatformTimingProfile};
@@ -54,8 +54,6 @@ use crate::machine_utils::{
 use crate::run_jitter::{first_run_offset, jitter_interval};
 use crate::tenant_network::TenantNetworkConfig;
 use crate::{Guid, InfinibandPortState, PersistedDevice, PersistedDpuMachine, scout_stream};
-
-type DpuDhcpRelayHandle = oneshot::Sender<()>;
 
 /// Abandon queued work for the current boot when the machine powers off or
 /// cycles. A retrying in-band action would otherwise block the power-change
@@ -927,14 +925,25 @@ impl MachineStateMachine {
                     self.actions.pop_front();
                     self.machine_interface_id = None;
                     self.machine_discovery_result = None;
-                    self.dpu_dhcp_relay_handle = None;
-                    self.live_state.write().unwrap().tenant_network_config = None;
-                    self.scout_stream = None;
+                    self.stop_os().await;
                 }
             }
         }
         self.update_live_state();
         None
+    }
+
+    /// Stop tasks owned by the current boot before powering off or dropping the actor.
+    pub(super) async fn stop_os(&mut self) {
+        if let Some(handle) = &mut self.dpu_dhcp_relay_handle {
+            handle.stop().await;
+            self.dpu_dhcp_relay_handle = None;
+        }
+        if let Some(handle) = &mut self.scout_stream {
+            handle.stop().await;
+            self.scout_stream = None;
+        }
+        self.live_state.write().unwrap().tenant_network_config = None;
     }
 
     /// Use a newly started BMC. A DPU's BMC learns the installed image and

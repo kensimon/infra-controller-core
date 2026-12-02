@@ -23,6 +23,7 @@ use dhcproto::v4::MessageType;
 use mac_address::MacAddress;
 use rpc::forge::ManagedHostNetworkConfigResponse;
 use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::api_client::{ApiClient, ClientApiError};
 use crate::config::{DhcpType, MachineATronConfig};
@@ -256,6 +257,18 @@ pub(super) struct DpuDhcpRelayServer {
     request_rx: Arc<RwLock<mpsc::UnboundedReceiver<DhcpRelayReply>>>,
 }
 
+pub(super) struct DpuDhcpRelayHandle {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl DpuDhcpRelayHandle {
+    pub(super) async fn stop(&mut self) {
+        drop(self.stop.take());
+        let _ = (&mut self.task).await;
+    }
+}
+
 impl DpuDhcpRelayServer {
     pub(super) fn new(reply_rx: mpsc::UnboundedReceiver<DhcpRelayReply>) -> Self {
         Self {
@@ -275,12 +288,16 @@ impl DpuDhcpRelayServer {
     pub(super) fn spawn(
         &self,
         network_config: ManagedHostNetworkConfigResponse,
-    ) -> oneshot::Sender<()> {
+    ) -> DpuDhcpRelayHandle {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let request_rx = self.request_rx.clone();
-        tokio::spawn(async move {
-            // Only one dhcp relay at a time can respond to requests.
-            let mut request_rx = request_rx.write().await;
+        let task = tokio::spawn(async move {
+            // Only one DHCP relay at a time can respond to requests.
+            let mut request_rx = tokio::select! {
+                biased;
+                _ = &mut stop_rx => return,
+                request_rx = request_rx.write() => request_rx,
+            };
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => {
@@ -297,7 +314,10 @@ impl DpuDhcpRelayServer {
                 }
             }
         });
-        stop_tx
+        DpuDhcpRelayHandle {
+            stop: Some(stop_tx),
+            task,
+        }
     }
 }
 
@@ -333,6 +353,18 @@ mod tests {
     use carbide_test_support::{Check, check_values};
 
     use super::*;
+
+    #[tokio::test]
+    async fn relay_stops_while_waiting_for_request_receiver() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let relay = DpuDhcpRelayServer::new(rx);
+        let held_receiver = relay.request_rx.write().await;
+        let mut handle = relay.spawn(ManagedHostNetworkConfigResponse::default());
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle.stop())
+            .await
+            .expect("shutdown waits for the relay task, even with the receiver held");
+        drop(held_receiver);
+    }
 
     #[test]
     fn derives_vendor_class_from_requester_and_machine() {
